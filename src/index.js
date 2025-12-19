@@ -4,6 +4,8 @@ const fs = require('fs');
 const { planActions, planActionsFromScreenshot, DEFAULT_MODEL, DEFAULT_API_KEY } = require('./gemini');
 const { launchStealthBrowser } = require('./browser');
 const { executeActions } = require('./actions');
+const logger = require('./logger');
+const { Metrics } = require('./metrics');
 
 function parseArgs(argv) {
   const args = {
@@ -75,9 +77,14 @@ async function main() {
   }
 
   const apiKey = process.env.GEMINI_API_KEY || DEFAULT_API_KEY;
+  if (!apiKey) {
+    logger.error('GEMINI_API_KEY environment variable must be set');
+    process.exit(1);
+  }
 
   const userDataDir = path.join(os.homedir(), '.local-chrome', 'gemini-profile');
   const { browser, page } = await launchStealthBrowser({ headless, userDataDir });
+  const metrics = new Metrics();
 
   try {
     const scratchpadName = scratchpad || 'scratchpad.md';
@@ -98,77 +105,206 @@ async function main() {
       await executeActions(page, plan.steps, runnerOptions);
     } else if (agentic || vision) {
       const boundedBatchSize = Number.isFinite(Number(batchSize)) ? Math.max(1, Math.min(50, Number(batchSize))) : 6;
-      const boundedMaxTurns = Number.isFinite(Number(maxTurns)) ? Math.max(0, Number(maxTurns)) : 0;
-      console.log(
-        `Agentic vision loop enabled (batch size: ${boundedBatchSize}; ` +
-          (boundedMaxTurns > 0 ? `max turns: ${boundedMaxTurns}` : 'no turn limit') +
-          ')'
-      );
+      // Default to 20 turns if not specified to prevent runaway costs
+      const boundedMaxTurns = Number.isFinite(Number(maxTurns)) && maxTurns > 0 ? Math.max(1, Number(maxTurns)) : 20;
+      logger.info('Agentic vision loop enabled', {
+        batchSize: boundedBatchSize,
+        maxTurns: boundedMaxTurns,
+        unlimited: maxTurns === 0
+      });
+      if (maxTurns === 0) {
+        logger.warn('Turn limit disabled - can incur high API costs');
+      }
 
       const history = [];
       let turn = 1;
-      while (boundedMaxTurns === 0 || turn <= boundedMaxTurns) {
-        const viewport = page.viewport?.() || null;
-        const screenshotType = process.env.VISION_SCREENSHOT_TYPE || 'jpeg';
-        const screenshotQuality = parseInt(process.env.VISION_JPEG_QUALITY || '70', 10);
-        const screenshotBuf = await page.screenshot(
-          screenshotType === 'png'
-            ? { type: 'png', fullPage: false }
-            : { type: 'jpeg', quality: screenshotQuality, fullPage: false }
-        );
+      let consecutiveErrors = 0;
+      const maxConsecutiveErrors = 3;
+      const unlimitedTurns = maxTurns === 0;
 
-        if (process.env.SAVE_VISION_SCREENSHOTS === '1') {
-          const ext = screenshotType === 'png' ? 'png' : 'jpg';
-          const filename = `vision-turn-${turn}-${Date.now()}.${ext}`;
-          const outPath = path.join(process.cwd(), filename);
-          fs.writeFileSync(outPath, screenshotBuf);
-          console.log(`Saved vision screenshot -> ${outPath}`);
+      // Loop detection: track action patterns
+      const recentActionPatterns = [];
+      const maxPatternHistory = 10;
+
+      function detectLoop() {
+        if (recentActionPatterns.length < 4) return false;
+
+        // Look for repeated patterns in last 6 turns
+        const recent = recentActionPatterns.slice(-6);
+        const patternStr = recent.join('|');
+
+        // Check if the same 2-action pattern repeats 3 times
+        for (let i = 0; i < recent.length - 5; i++) {
+          const pattern = `${recent[i]}|${recent[i + 1]}`;
+          let count = 0;
+          for (let j = i; j < recent.length - 1; j++) {
+            const current = `${recent[j]}|${recent[j + 1]}`;
+            if (current === pattern) count++;
+          }
+          if (count >= 3) return true;
         }
 
-        const scratchpadPath = resolveFileWithinBase(process.cwd(), scratchpadName, 'scratchpad.md');
-        const scratchpadText = readTail(scratchpadPath, process.env.SCRATCHPAD_CONTEXT_CHARS || 6000);
+        return false;
+      }
 
-        console.log(`Planning (turn ${turn})...`);
-        const plan = await planActionsFromScreenshot(
-          prompt,
-          {
-            screenshotBase64: screenshotBuf.toString('base64'),
-            screenshotMimeType: screenshotType === 'png' ? 'image/png' : 'image/jpeg',
-            url: page.url(),
-            viewport,
-            history,
-            scratchpadText,
-            scratchpadFile: scratchpadName
-          },
-          { apiKey, model, maxSteps: boundedBatchSize }
-        );
+      while (unlimitedTurns || turn <= boundedMaxTurns) {
+        metrics.recordTurn();
 
-        const steps = Array.isArray(plan.steps) && plan.steps.length ? plan.steps : [{ action: 'done' }];
-        steps.forEach((step, i) => console.log(`  ${i + 1}. ${step.action} ${step.selector || step.url || step.text || ''}`.trim()));
+        // Warn when approaching turn limit
+        if (!unlimitedTurns && turn === boundedMaxTurns - 2) {
+          logger.warn('Approaching turn limit', { turn, maxTurns: boundedMaxTurns });
+        }
 
-        await executeActions(page, steps, {
-          ...runnerOptions,
-          onStepComplete: ({ step, url }) => {
-            history.push({
-              action: step.action,
-              detail: step.selector || step.url || step.text || step.note || '',
-              url
-            });
+        // Stop if too many consecutive errors
+        if (consecutiveErrors >= maxConsecutiveErrors) {
+          logger.error('Too many consecutive errors - stopping', {
+            consecutiveErrors,
+            maxConsecutiveErrors
+          });
+          break;
+        }
+
+        // Detect infinite loops
+        if (detectLoop()) {
+          logger.warn('Infinite loop detected - stopping', {
+            recentPatterns: recentActionPatterns.slice(-6),
+            message: 'The agent is repeating the same actions. Consider refining the prompt or task.'
+          });
+          break;
+        }
+
+        try {
+          const viewport = page.viewport?.() || null;
+          const screenshotType = process.env.VISION_SCREENSHOT_TYPE || 'jpeg';
+          // Lower default quality to 60 to reduce token usage (was 70)
+          const screenshotQuality = parseInt(process.env.VISION_JPEG_QUALITY || '60', 10);
+          // Optimize screenshot size by default (use only visible viewport, not full page)
+          const screenshotBuf = await page.screenshot(
+            screenshotType === 'png'
+              ? { type: 'png', fullPage: false, optimizeForSpeed: true }
+              : { type: 'jpeg', quality: screenshotQuality, fullPage: false, optimizeForSpeed: true }
+          );
+
+          metrics.recordScreenshot(screenshotBuf.length);
+          logger.debug('Screenshot captured', {
+            type: screenshotType,
+            quality: screenshotQuality,
+            size: screenshotBuf.length,
+            viewport: viewport ? `${viewport.width}x${viewport.height}` : 'unknown'
+          });
+
+          if (process.env.SAVE_VISION_SCREENSHOTS === '1') {
+            const ext = screenshotType === 'png' ? 'png' : 'jpg';
+            const filename = `vision-turn-${turn}-${Date.now()}.${ext}`;
+            const outPath = path.join(process.cwd(), filename);
+            fs.writeFileSync(outPath, screenshotBuf);
+            console.log(`Saved vision screenshot -> ${outPath}`);
           }
-        });
 
-        if (steps.some((s) => s?.action === 'done')) break;
+          const scratchpadPath = resolveFileWithinBase(process.cwd(), scratchpadName, 'scratchpad.md');
+          const scratchpadText = readTail(scratchpadPath, process.env.SCRATCHPAD_CONTEXT_CHARS || 6000);
+
+          console.log(`Planning (turn ${turn})...`);
+          const apiStartTime = Date.now();
+          const plan = await planActionsFromScreenshot(
+            prompt,
+            {
+              screenshotBase64: screenshotBuf.toString('base64'),
+              screenshotMimeType: screenshotType === 'png' ? 'image/png' : 'image/jpeg',
+              url: page.url(),
+              viewport,
+              history,
+              scratchpadText,
+              scratchpadFile: scratchpadName
+            },
+            { apiKey, model, maxSteps: boundedBatchSize }
+          );
+          metrics.recordApiCall(Date.now() - apiStartTime);
+
+          const steps = Array.isArray(plan.steps) && plan.steps.length ? plan.steps : [{ action: 'done' }];
+          steps.forEach((step, i) => console.log(`  ${i + 1}. ${step.action} ${step.selector || step.url || step.text || ''}`.trim()));
+
+          // Track action patterns for loop detection
+          const turnPattern = steps.map(s => s.action).join(',');
+          recentActionPatterns.push(turnPattern);
+          if (recentActionPatterns.length > maxPatternHistory) {
+            recentActionPatterns.shift();
+          }
+
+          await executeActions(page, steps, {
+            ...runnerOptions,
+            onStepComplete: ({ step, url }) => {
+              metrics.recordAction();
+              history.push({
+                action: step.action,
+                detail: step.selector || step.url || step.text || step.note || '',
+                url
+              });
+            },
+            onStepError: ({ step, error }) => {
+              metrics.recordError();
+              logger.error('Action failed', {
+                action: step.action,
+                error: error.message
+              });
+            }
+          });
+
+          // Reset consecutive errors on success
+          consecutiveErrors = 0;
+
+          if (steps.some((s) => s?.action === 'done')) {
+            metrics.markCompleted();
+            break;
+          }
+        } catch (turnError) {
+          consecutiveErrors++;
+          metrics.recordError();
+          logger.error(`Turn ${turn} failed`, {
+            error: turnError.message,
+            consecutiveErrors,
+            willRetry: consecutiveErrors < maxConsecutiveErrors
+          });
+
+          // If we've hit the error limit, the loop will break on next iteration
+          // Otherwise, continue to next turn
+          if (consecutiveErrors >= maxConsecutiveErrors) {
+            continue;
+          }
+        }
+
         turn += 1;
+      }
+
+      // Check if we hit the turn limit
+      if (!unlimitedTurns && turn > boundedMaxTurns) {
+        logger.warn('Reached turn limit - task may be incomplete', {
+          maxTurns: boundedMaxTurns,
+          message: 'Increase MAX_TURNS if more iterations are needed'
+        });
       }
     } else {
       throw new Error('Invalid mode selection');
     }
+
+    // Print metrics summary
+    if (process.env.SHOW_METRICS !== '0') {
+      metrics.printSummary();
+    }
+
     if (process.env.PERSIST_BROWSER !== '1') {
       await browser.close();
     }
   } catch (err) {
-    console.error('Run failed:', err);
+    logger.error('Run failed', { error: err.message, stack: err.stack });
+
+    // Print metrics even on error
+    if (process.env.SHOW_METRICS !== '0') {
+      metrics.printSummary();
+    }
+
     await browser.close();
+    process.exit(1);
   }
 }
 
