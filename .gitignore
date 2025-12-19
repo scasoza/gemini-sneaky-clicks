@@ -1,0 +1,12 @@
+node_modules
+.env
+.env.*
+scratchpad.md
+vision-turn-*.jpg
+vision-turn-*.png
+screenshot-*.png
+screenshot-*.jpg
+*.log
+npm-debug.log*
+package-lock.json.*
+.DS_Store

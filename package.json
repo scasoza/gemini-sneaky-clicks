@@ -1,0 +1,18 @@
+{
+  "name": "gemini-browser-agent",
+  "version": "0.1.0",
+  "description": "Gemini-driven, stealthy browser controller",
+  "main": "src/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/index.js",
+    "demo": "node src/index.js --prompt=\"open a news site and scroll\""
+  },
+  "dependencies": {
+    "@google/generative-ai": "^0.24.1",
+    "puppeteer": "^24.10.2",
+    "puppeteer-extra": "^3.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.1",
+    "user-agents": "^1.0.141"
+  }
+}
