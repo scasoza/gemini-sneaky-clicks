@@ -255,18 +255,115 @@ async function runStep(page, step, options = {}) {
           { selector: step.selector, attribute, limit, maxChars }
         );
 
-        const state = (options.state ||= {});
-        const seen = (state.extractSeen ||= new Set());
-        const unique = [];
-        for (const item of items || []) {
-          const key = String(item);
-          if (seen.has(key)) continue;
-          seen.add(key);
-          unique.push(prefix + key);
+        // Use structured state manager if available, otherwise fall back to in-memory deduplication
+        let newItems = 0;
+        let duplicates = 0;
+
+        if (options.stateManager && options.stateManager.exists()) {
+          // Use structured state for deduplication and tracking
+          const results = options.stateManager.addItems(items || []);
+          newItems = results.added;
+          duplicates = results.duplicates;
+
+          // Also append to scratchpad for backward compatibility
+          const unique = items
+            .filter((item, idx) => {
+              // Check if this was a new item (not a duplicate)
+              const hash = options.stateManager.hashItem(item);
+              return options.stateManager.state.dedup_hashes.has(hash);
+            })
+            .slice(-results.added) // Only the items we just added
+            .map(item => prefix + String(item));
+
+          if (unique.length > 0) {
+            appendLinesToScratchpad(scratchpadPath, unique);
+          }
+
+          console.log(`Extracted ${items.length} items: ${newItems} new, ${duplicates} duplicates (Total: ${options.stateManager.state.progress.items_collected})`);
+
+          // Auto-checkpoint if threshold reached
+          if (options.stateManager.shouldCheckpoint()) {
+            const checkpoint = options.stateManager.checkpoint();
+            console.log(`✓ Auto-checkpoint created: ${require('path').basename(checkpoint)}`);
+          }
+        } else {
+          // Fallback to old in-memory deduplication
+          const state = (options.state ||= {});
+          const seen = (state.extractSeen ||= new Set());
+          const unique = [];
+          for (const item of items || []) {
+            const key = String(item);
+            if (seen.has(key)) {
+              duplicates++;
+              continue;
+            }
+            seen.add(key);
+            newItems++;
+            unique.push(prefix + key);
+          }
+
+          appendLinesToScratchpad(scratchpadPath, unique);
+          console.log(`Extracted ${unique.length} items -> ${scratchpadPath}`);
+        }
+      }
+      break;
+    case 'plan':
+      {
+        // Initialize structured state for long-horizon task
+        if (!options.stateManager) {
+          console.log('Skipping plan action - structured state is disabled');
+          break;
         }
 
-        appendLinesToScratchpad(scratchpadPath, unique);
-        console.log(`Extracted ${unique.length} items -> ${scratchpadPath}`);
+        const goal = step.goal || step.text || 'Complete the task';
+        const plan = step.plan || step.phases || [];
+        const targetCount = step.target_count || step.items || null;
+        const checkpointInterval = step.checkpoint_interval || options.checkpointInterval || 25;
+
+        options.stateManager.init(goal, plan, {
+          target_count: targetCount,
+          checkpoint_interval: checkpointInterval
+        });
+
+        console.log(`Task planned: ${goal}`);
+        if (plan.length > 0) {
+          console.log(`Phases (${plan.length}):`);
+          plan.forEach((phase, i) => console.log(`  ${i + 1}. ${phase}`));
+        }
+        if (targetCount) {
+          console.log(`Target: ${targetCount} items`);
+        }
+      }
+      break;
+    case 'checkpoint':
+      {
+        // Create an explicit checkpoint
+        if (!options.stateManager || !options.stateManager.exists()) {
+          console.log('Skipping checkpoint - no structured state initialized');
+          break;
+        }
+
+        const checkpoint = options.stateManager.checkpoint();
+        console.log(`✓ Checkpoint created: ${path.basename(checkpoint)}`);
+      }
+      break;
+    case 'exportData':
+      {
+        // Export collected data to file
+        if (!options.stateManager || !options.stateManager.exists()) {
+          console.log('Skipping export - no structured state initialized');
+          break;
+        }
+
+        const outputFile = step.file || step.text || 'collected-data.json';
+        const format = step.format || 'json';
+
+        try {
+          options.stateManager.exportData(outputFile, format);
+          console.log(`✓ Exported ${options.stateManager.state.progress.items_collected} items to ${outputFile}`);
+        } catch (error) {
+          console.error(`Failed to export data: ${error.message}`);
+        }
       }
       break;
     case 'userControl':
@@ -274,6 +371,14 @@ async function runStep(page, step, options = {}) {
       break;
     case 'done':
       // Allows planner loops to terminate early.
+      // Auto-export data if state manager has collected items
+      if (options.stateManager && options.stateManager.exists()) {
+        const itemCount = options.stateManager.state.progress.items_collected;
+        if (itemCount > 0) {
+          console.log(`\nTask complete! Collected ${itemCount} items.`);
+          console.log('Use the exportData action to save results, or access agent-state.json directly.');
+        }
+      }
       break;
     default:
       console.log(`Skipping unsupported action: ${step.action}`);
