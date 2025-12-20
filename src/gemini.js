@@ -1,7 +1,7 @@
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 
-// Default to provided key/model; env vars still override if present.
-const DEFAULT_API_KEY = process.env.GEMINI_API_KEY || 'AIzaSyDWJ01JAXfupxWStQSLnvynR9NqzIHt6aA';
+// API key must be provided via environment variable
+const DEFAULT_API_KEY = process.env.GEMINI_API_KEY;
 const DEFAULT_MODEL = process.env.GEMINI_MODEL || 'gemini-3-flash-preview';
 
 const RESPONSE_SCHEMA = {
@@ -63,6 +63,56 @@ const RESPONSE_SCHEMA = {
   },
   required: ['steps']
 };
+
+// Timeout wrapper with configurable timeout (default 60s)
+async function withTimeout(promise, timeoutMs = 60000, errorMessage = 'Operation timed out') {
+  let timeoutId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(errorMessage)), timeoutMs);
+  });
+
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+// Exponential backoff retry logic
+async function retryWithBackoff(fn, options = {}) {
+  const {
+    maxAttempts = 3,
+    initialDelayMs = 1000,
+    maxDelayMs = 10000,
+    backoffMultiplier = 2,
+    shouldRetry = (error) => true
+  } = options;
+
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+
+      // Don't retry if this is the last attempt or if error is not retryable
+      if (attempt >= maxAttempts || !shouldRetry(error)) {
+        throw error;
+      }
+
+      // Calculate delay with exponential backoff
+      const delay = Math.min(
+        initialDelayMs * Math.pow(backoffMultiplier, attempt - 1),
+        maxDelayMs
+      );
+
+      console.log(`API call failed (attempt ${attempt}/${maxAttempts}), retrying in ${delay}ms...`);
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+
+  throw lastError;
+}
 
 function getModel(apiKey, modelName) {
   if (!apiKey) {
@@ -139,11 +189,29 @@ async function planActions(prompt, options = {}) {
 
     let result;
     try {
-      result = await genModel.generateContent({
-        systemInstruction,
-        contents,
-        generationConfig
-      });
+      // Wrap API call with timeout and retry logic
+      result = await retryWithBackoff(
+        () => withTimeout(
+          genModel.generateContent({
+            systemInstruction,
+            contents,
+            generationConfig
+          }),
+          Number(process.env.GEMINI_TIMEOUT_MS) || 60000,
+          'Gemini API call timed out'
+        ),
+        {
+          maxAttempts: 3,
+          initialDelayMs: 1000,
+          shouldRetry: (error) => {
+            // Don't retry 404s (model not found)
+            const notFound = error?.status === 404 || /not found/i.test(error?.message || '');
+            // Don't retry timeouts (they're already slow)
+            const timeout = /timed out/i.test(error?.message || '');
+            return !notFound && !timeout;
+          }
+        }
+      );
     } catch (err) {
       const notFound = err?.status === 404 || /not found/i.test(err?.message || '');
       if (notFound) {
@@ -301,11 +369,29 @@ async function planActionsFromScreenshot(prompt, context = {}, options = {}) {
 
     let result;
     try {
-      result = await genModel.generateContent({
-        systemInstruction,
-        contents,
-        generationConfig
-      });
+      // Wrap API call with timeout and retry logic
+      result = await retryWithBackoff(
+        () => withTimeout(
+          genModel.generateContent({
+            systemInstruction,
+            contents,
+            generationConfig
+          }),
+          Number(process.env.GEMINI_TIMEOUT_MS) || 60000,
+          'Gemini API call timed out'
+        ),
+        {
+          maxAttempts: 3,
+          initialDelayMs: 1000,
+          shouldRetry: (error) => {
+            // Don't retry 404s (model not found)
+            const notFound = error?.status === 404 || /not found/i.test(error?.message || '');
+            // Don't retry timeouts (they're already slow)
+            const timeout = /timed out/i.test(error?.message || '');
+            return !notFound && !timeout;
+          }
+        }
+      );
     } catch (err) {
       const notFound = err?.status === 404 || /not found/i.test(err?.message || '');
       if (notFound) {

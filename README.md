@@ -8,11 +8,13 @@ A small Node.js utility that lets a Gemini model (Flash or Pro) plan actions and
    cd gemini-browser-agent
    npm install
    ```
-2. (Optional) Override the built-in Gemini key/model:
+2. Set your Gemini API key:
    ```bash
-   export GEMINI_API_KEY="your-key"          # default baked-in key is used otherwise
-   export GEMINI_MODEL="gemini-3-flash-preview" # defaults to gemini-3-flash-preview; no automatic fallback
+   export GEMINI_API_KEY="your-key"          # REQUIRED - no default key provided
+   export GEMINI_MODEL="gemini-3-flash-preview" # defaults to gemini-3-flash-preview
    ```
+
+**Note:** As of the latest version, you must provide your own `GEMINI_API_KEY`. The hardcoded API key has been removed for security.
 
 ## Run
 ```bash
@@ -23,14 +25,14 @@ node src/index.js --prompt="open a news site, search AI, scroll a bit"
 Flags / env:
 - `--model=` to pick model (defaults to `gemini-3-flash-preview`; if unavailable you must override explicitly, no auto-fallback).
 - Default mode is `--agentic`: screenshot → batch of steps → act → repeat until `done`.
-- `--plan` to use the old one-shot “preplanned steps” mode (no screenshots).
+- `--plan` to use the old one-shot "preplanned steps" mode (no screenshots).
 - `--vision` is an alias for the same screenshot-driven loop.
 - `--batch-size=` (or `BATCH_SIZE`) to control how many actions the model can return per screenshot (default: 6).
-- `--max-turns=` (or `MAX_TURNS`) to cap replanning turns (default: unlimited when unset/0).
+- `--max-turns=` (or `MAX_TURNS`) to cap replanning turns (default: 20 to prevent runaway costs; set to 0 for unlimited).
 - `--scratchpad=` (or `SCRATCHPAD`) to set the scratchpad file (default: `scratchpad.md` in the current directory). The model receives the scratchpad tail as context each turn.
 - `--clear-scratchpad` to empty the scratchpad before starting.
-- (Vision) `SAVE_VISION_SCREENSHOTS=1` to write each turn’s screenshot to the current directory.
-- (Vision) `VISION_SCREENSHOT_TYPE=png` (default is `jpeg`) and `VISION_JPEG_QUALITY=70`.
+- (Vision) `SAVE_VISION_SCREENSHOTS=1` to write each turn's screenshot to the current directory.
+- (Vision) `VISION_SCREENSHOT_TYPE=png` (default is `jpeg`) and `VISION_JPEG_QUALITY=60` (lowered from 70 to reduce token usage).
 
 ### Model availability
 - Default model is `gemini-3-flash-preview`. If your key/project lacks access (404), set `GEMINI_MODEL` or `--model` to a model you can use; the tool will not auto-switch.
@@ -59,6 +61,41 @@ In `--vision` mode, Gemini also receives a screenshot each turn and can output c
 
 ### User control for logins
 - If a login/sign-in/2FA/captcha gate requires human interaction, the model can emit a `userControl` step so you can take over the browser, then press Enter to resume.
+
+## Advanced Features
+
+### Logging and Debugging
+- `LOG_LEVEL=DEBUG|INFO|WARN|ERROR` - Set logging verbosity (default: INFO)
+- `JSON_LOGS=1` - Enable structured JSON logging for machine parsing
+- Debug logs include screenshot sizes, API call timing, and detailed error information
+
+### Metrics and Performance Tracking
+- Automatic metrics tracking for all runs
+- Metrics include:
+  - Total duration and number of turns
+  - Actions executed and API calls made
+  - Average API call latency
+  - Screenshot sizes and counts
+  - Error counts and completion status
+- Set `SHOW_METRICS=0` to disable metrics summary (enabled by default)
+
+### Error Recovery and Reliability
+- **API Timeouts**: Configurable timeout for Gemini API calls (default: 60s)
+  - Set `GEMINI_TIMEOUT_MS` to override
+- **Automatic Retries**: Failed API calls retry up to 3 times with exponential backoff
+- **Consecutive Error Handling**: Agent stops after 3 consecutive turn failures
+- **Turn Limit Warnings**: Alerts when approaching configured turn limit
+
+### Loop Detection
+- Automatically detects when the agent is stuck in infinite loops
+- Tracks action patterns and stops if repeated sequences are detected
+- Helps prevent wasted API calls on unachievable tasks
+
+### Cost Controls
+- Default turn limit of 20 to prevent runaway API costs (was unlimited)
+- Optimized screenshot quality (JPEG quality 60 vs 70) to reduce token usage
+- Vision screenshots use viewport-only captures (not full page) for efficiency
+- Set `MAX_TURNS=0` to remove limit (use with caution)
 
 ## Notes
 - Keep prompts specific so the model picks stable selectors (e.g., mention visible text or aria labels).
