@@ -6,6 +6,7 @@ const { launchStealthBrowser } = require('./browser');
 const { executeActions } = require('./actions');
 const logger = require('./logger');
 const { Metrics } = require('./metrics');
+const AgentState = require('./state');
 
 function parseArgs(argv) {
   const args = {
@@ -18,7 +19,13 @@ function parseArgs(argv) {
     maxTurns: Number.isFinite(Number(process.env.MAX_TURNS)) ? parseInt(process.env.MAX_TURNS, 10) : 0,
     batchSize: Number.isFinite(Number(process.env.BATCH_SIZE)) ? parseInt(process.env.BATCH_SIZE, 10) : 6,
     scratchpad: process.env.SCRATCHPAD || '',
-    clearScratchpad: false
+    clearScratchpad: false,
+    // Structured state options
+    enableState: process.env.ENABLE_STATE !== '0', // Enabled by default
+    stateFile: process.env.STATE_FILE || 'agent-state.json',
+    checkpointInterval: parseInt(process.env.CHECKPOINT_INTERVAL || '25', 10),
+    reflectionInterval: parseInt(process.env.REFLECTION_INTERVAL || '10', 10),
+    resumeState: true
   };
   argv.forEach((arg) => {
     if (arg.startsWith('--prompt=')) args.prompt = arg.split('=').slice(1).join('=');
@@ -31,6 +38,13 @@ function parseArgs(argv) {
     else if (arg.startsWith('--batch-size=')) args.batchSize = parseInt(arg.split('=').slice(1).join('='), 10);
     else if (arg.startsWith('--scratchpad=')) args.scratchpad = arg.split('=').slice(1).join('=');
     else if (arg === '--clear-scratchpad') args.clearScratchpad = true;
+    // Structured state args
+    else if (arg === '--no-state') args.enableState = false;
+    else if (arg === '--enable-state') args.enableState = true;
+    else if (arg.startsWith('--state-file=')) args.stateFile = arg.split('=').slice(1).join('=');
+    else if (arg.startsWith('--checkpoint-interval=')) args.checkpointInterval = parseInt(arg.split('=').slice(1).join('='), 10);
+    else if (arg.startsWith('--reflection-interval=')) args.reflectionInterval = parseInt(arg.split('=').slice(1).join('='), 10);
+    else if (arg === '--no-resume') args.resumeState = false;
   });
 
   if (args.plan) {
@@ -70,7 +84,12 @@ function readTail(filePath, maxChars) {
 }
 
 async function main() {
-  const { prompt, model, headless, vision, agentic, plan, maxTurns, batchSize, scratchpad, clearScratchpad } = parseArgs(process.argv.slice(2));
+  const args = parseArgs(process.argv.slice(2));
+  const {
+    prompt, model, headless, vision, agentic, plan, maxTurns, batchSize, scratchpad, clearScratchpad,
+    enableState, stateFile, checkpointInterval, reflectionInterval, resumeState
+  } = args;
+
   if (!prompt) {
     console.error('Provide a prompt via --prompt="..." (example: --prompt="find the latest AI news and scroll")');
     process.exit(1);
@@ -86,12 +105,37 @@ async function main() {
   const { browser, page } = await launchStealthBrowser({ headless, userDataDir });
   const metrics = new Metrics();
 
+  // Initialize structured state manager
+  let stateManager = null;
+  if (enableState) {
+    stateManager = new AgentState(stateFile, logger);
+
+    if (stateManager.exists() && resumeState) {
+      logger.info('Found existing state - resuming task', {
+        file: stateFile,
+        items: stateManager.state.progress.items_collected,
+        goal: stateManager.state.goal
+      });
+    } else if (!stateManager.exists()) {
+      logger.info('Structured state enabled', {
+        file: stateFile,
+        checkpointInterval
+      });
+    } else {
+      logger.info('Starting fresh (existing state ignored)', { file: stateFile });
+      stateManager.clear();
+    }
+  }
+
   try {
     const scratchpadName = scratchpad || 'scratchpad.md';
     const runnerOptions = {
       scratchpadFile: scratchpadName,
       scratchpadBaseDir: process.cwd(),
-      state: {}
+      state: {},
+      stateManager,
+      checkpointInterval,
+      reflectionInterval
     };
     if (clearScratchpad) {
       await executeActions(page, [{ action: 'scratchpad', mode: 'clear', file: scratchpadName }], runnerOptions);
@@ -204,6 +248,12 @@ async function main() {
           const scratchpadPath = resolveFileWithinBase(process.cwd(), scratchpadName, 'scratchpad.md');
           const scratchpadText = readTail(scratchpadPath, process.env.SCRATCHPAD_CONTEXT_CHARS || 6000);
 
+          // Inject state summary if available
+          const stateSummary = stateManager ? stateManager.getSummaryText() : null;
+
+          // Add reflection prompt every N turns
+          const shouldReflect = reflectionInterval > 0 && turn % reflectionInterval === 0 && turn > 0;
+
           console.log(`Planning (turn ${turn})...`);
           const apiStartTime = Date.now();
           const plan = await planActionsFromScreenshot(
@@ -215,7 +265,10 @@ async function main() {
               viewport,
               history,
               scratchpadText,
-              scratchpadFile: scratchpadName
+              scratchpadFile: scratchpadName,
+              stateSummary,
+              shouldReflect,
+              turn
             },
             { apiKey, model, maxSteps: boundedBatchSize }
           );

@@ -261,7 +261,7 @@ async function planActions(prompt, options = {}) {
 
 async function planActionsFromScreenshot(prompt, context = {}, options = {}) {
   const { apiKey = DEFAULT_API_KEY, model = DEFAULT_MODEL } = options;
-  const { screenshotBase64, screenshotMimeType, url, viewport, history, scratchpadText, scratchpadFile } = context;
+  const { screenshotBase64, screenshotMimeType, url, viewport, history, scratchpadText, scratchpadFile, stateSummary, shouldReflect, turn } = context;
   if (!screenshotBase64) throw new Error('planActionsFromScreenshot missing screenshotBase64');
   const mimeType = screenshotMimeType || 'image/png';
   const singleStep = options.singleStep === true;
@@ -305,12 +305,17 @@ async function planActionsFromScreenshot(prompt, context = {}, options = {}) {
           'If a login/sign-in/auth/2FA/captcha gate requires a human to proceed, output a `userControl` step and stop. ' +
           'For clicking based on the screenshot, you may use `clickAt` (x,y) or `clickBox` (box x,y,width,height). ' +
           'Coordinates must be in screenshot pixels relative to the top-left of the screenshot (0,0). ' +
-          'Use `extract` steps when possible to capture DOM text/links into the scratchpad (e.g., listing titles, prices, URLs). ' +
-          `Use \`scratchpad\` for memory and intermediate notes; keep \`text\` concise (<= ${maxScratchpadChars} chars). ` +
-          'Use `writeFile` to write final outputs to a named file (same fields as scratchpad). ' +
-          'Do not enumerate long lists inside `scratchpad`; prefer `extract` + scrolling for many items. ' +
-          (viewport ? `Viewport: ${viewport.width}x${viewport.height}. ` : '') +
-          'Return strict JSON only (no markdown/code fences). Do not include literal newlines in JSON strings; use \\n if needed. ' +
+          '\n\nMEMORY & STATE MANAGEMENT:\n' +
+          '- For long-horizon tasks (collecting 50+ items), use `plan` action first to initialize tracking (fields: goal, plan[array], target_count)\n' +
+          '- Use `extract` steps to capture DOM text/links - items are automatically deduplicated and tracked\n' +
+          '- Progress is tracked automatically (items collected, pages visited, etc.) and shown in TASK STATE SUMMARY\n' +
+          '- Checkpoints are created automatically every 25 items (configurable), or use `checkpoint` action explicitly\n' +
+          '- Use `exportData` action to save collected data to file (fields: file, format[json/jsonl/csv])\n' +
+          `- Use \`scratchpad\` for memory and intermediate notes; keep \`text\` concise (<= ${maxScratchpadChars} chars)\n` +
+          '- Use `writeFile` to write final outputs to a named file (same fields as scratchpad)\n' +
+          '- Do not enumerate long lists inside `scratchpad`; prefer `extract` + scrolling for many items\n' +
+          (viewport ? `\nViewport: ${viewport.width}x${viewport.height}. ` : '') +
+          '\nReturn strict JSON only (no markdown/code fences). Do not include literal newlines in JSON strings; use \\n if needed. ' +
           'If the goal is achieved or no further steps are needed, output a single `done` step.'
       }
     ]
@@ -342,6 +347,29 @@ async function planActionsFromScreenshot(prompt, context = {}, options = {}) {
         ? '\nIMPORTANT: Your previous response was invalid or truncated. Return COMPLETE strict JSON now.'
         : '';
 
+    // Inject structured state summary if available
+    const stateSection = stateSummary ? `\n\n${stateSummary}\n` : '';
+
+    // Add reflection prompt periodically
+    const reflectionPrompt = shouldReflect ? `
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🤔 REFLECTION CHECKPOINT (Turn ${turn})
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Before proceeding, reflect on your progress:
+
+1. Am I making meaningful progress toward the goal?
+2. Have I been repeating the same actions without advancing?
+3. Are there any duplicates in my recent extractions?
+4. Should I adjust my strategy (e.g., different selectors, pagination approach)?
+5. Have I created a checkpoint recently if I'm collecting data?
+
+Based on this reflection, decide your next actions thoughtfully.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+` : '';
+
     const contents = [
       {
         role: 'user',
@@ -350,9 +378,11 @@ async function planActionsFromScreenshot(prompt, context = {}, options = {}) {
             text:
               `User goal: ${prompt}` +
               (url ? `\nCurrent URL: ${url}` : '') +
+              stateSection +
               historyText +
               scratchpadHeader +
               scratchpadSnippet +
+              reflectionPrompt +
               '\nReturn only JSON.' +
               attemptNote
           },
